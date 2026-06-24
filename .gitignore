@@ -26,7 +26,7 @@ ENV/
 Thumbs.db
 
 # Streamlit
-.streamlit/
+# .streamlit/
 
 # Embedding model cache (large, auto-downloaded)
 # ~/.cache/torch/

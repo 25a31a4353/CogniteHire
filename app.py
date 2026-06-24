@@ -19,7 +19,7 @@ import pandas as pd
 BASE_DIR = Path(__file__).parent
 sys.path.insert(0, str(BASE_DIR))
 
-from src.jd_parser import parse_jd
+from src.jd_parser import parse_jd, refine_jd_locally, refine_jd_with_gemini
 from src.embedder import batch_compute_similarities
 from src.candidate_scorer import score_all_candidates
 from src.ranker import rank_candidates, compute_summary_stats
@@ -404,6 +404,11 @@ def candidates_to_csv_bytes(ranked: list) -> bytes:
 # ---------------------------------------------------------------------------
 
 def main():
+    if "active_jd" not in st.session_state:
+        st.session_state["active_jd"] = load_default_jd()
+    if "chat_history" not in st.session_state:
+        st.session_state["chat_history"] = []
+
     # ── Sidebar ───────────────────────────────────────────────────────────────
     with st.sidebar:
         st.markdown("""
@@ -421,19 +426,74 @@ def main():
 </div>
 """, unsafe_allow_html=True)
 
-        st.markdown("### 📋 Job Description")
-        default_jd = load_default_jd()
-        jd_input = st.text_area(
-            "Edit or paste JD (JSON):",
-            value=json.dumps(default_jd, indent=2),
-            height=280,
-            key="jd_input",
-        )
+        st.markdown("### 📋 Active Job Profile")
+        active_jd = st.session_state["active_jd"]
+
+        req_skills_str = ", ".join(active_jd.get("required_skills", [])) if active_jd.get("required_skills") else "None"
+        st.markdown(f"""
+        <div style="background:rgba(255,255,255,0.03);border:1px solid #334155;border-radius:10px;padding:0.75rem;margin-bottom:1rem;">
+          <div style="font-size:0.72rem;color:#64748b;text-transform:uppercase;letter-spacing:0.05em;">Role Title</div>
+          <div style="font-size:0.95rem;font-weight:700;color:#818cf8;margin-bottom:0.4rem;">{active_jd.get('title', 'N/A')}</div>
+          <div style="font-size:0.72rem;color:#64748b;text-transform:uppercase;letter-spacing:0.05em;">Required Skills</div>
+          <div style="font-size:0.8rem;color:#e2e8f0;font-weight:500;margin-bottom:0.4rem;word-wrap:break-word;">{req_skills_str}</div>
+          <div style="font-size:0.72rem;color:#64748b;text-transform:uppercase;letter-spacing:0.05em;">Experience Required</div>
+          <div style="font-size:0.8rem;color:#e2e8f0;font-weight:500;">{active_jd.get('min_experience_years', 0)} years</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.markdown("### 💬 JD Chatspace")
+        chat_html = ""
+        for speaker, msg in st.session_state["chat_history"][-3:]:
+            if speaker == "User":
+                chat_html += f'<div style="margin-bottom:0.4rem;font-size:0.78rem;"><strong>👤 You:</strong> {msg}</div>'
+            else:
+                chat_html += f'<div style="margin-bottom:0.4rem;font-size:0.78rem;color:#a5b4fc;"><strong>🤖 AI:</strong> {msg}</div>'
+
+        if chat_html:
+            st.markdown(f"""
+            <div style="background:rgba(15,23,42,0.6);border:1px solid #1e293b;border-radius:8px;padding:0.5rem 0.75rem;margin-bottom:0.75rem;max-height:150px;overflow-y:auto;">
+              {chat_html}
+            </div>
+            """, unsafe_allow_html=True)
+
+        chat_msg = st.text_input("Type to refine Job Description:", placeholder="e.g. 'require AWS' or 'Python dev'", key="chat_input")
+        send_col, reset_col = st.columns([1, 1])
+
+        with send_col:
+            send_chat = st.button("Send 💬", key="send_chat_btn")
+        with reset_col:
+            reset_jd = st.button("Reset 🔄", key="reset_jd_btn")
+
+        if (send_chat or chat_msg) and chat_msg:
+            prompt = chat_msg.strip()
+            from src.llm_reranker import _load_api_key
+            api_key = _load_api_key()
+
+            updated_jd = None
+            if api_key:
+                try:
+                    with st.spinner("AI understanding..."):
+                        updated_jd = refine_jd_with_gemini(st.session_state["active_jd"], prompt, api_key)
+                except Exception:
+                    pass
+
+            if updated_jd is None:
+                updated_jd = refine_jd_locally(st.session_state["active_jd"], prompt)
+
+            st.session_state["active_jd"] = updated_jd
+            st.session_state["chat_history"].append(("User", prompt))
+            st.session_state["chat_history"].append(("AI", f"Updated JD details for **{updated_jd.get('title')}**."))
+            st.rerun()
+
+        if reset_jd:
+            st.session_state["active_jd"] = load_default_jd()
+            st.session_state["chat_history"] = []
+            st.rerun()
 
         st.markdown("---")
         st.markdown("### 📤 Upload Candidate Data")
         uploaded_files = st.file_uploader(
-            "Upload spreadsheets (CSV/XLSX), PDF resumes, ZIP, or JSON",
+            "Upload CSV, Excel, PDF resumes, ZIP, or JSON",
             type=["csv", "xlsx", "xls", "pdf", "zip", "json"],
             accept_multiple_files=True,
             key="candidate_uploader",
@@ -445,11 +505,7 @@ def main():
 
             if current_upload_keys != last_upload_keys:
                 all_candidates = []
-                try:
-                    jd_raw = json.loads(jd_input)
-                except Exception:
-                    jd_raw = {"description": jd_input}
-                parsed_jd = parse_jd(jd_raw)
+                parsed_jd = st.session_state["active_jd"]
 
                 with st.spinner("Processing uploaded files..."):
                     for f in uploaded_files:
@@ -461,7 +517,6 @@ def main():
                     st.session_state["uploaded_candidates"] = all_candidates
                     st.session_state["last_upload_keys"] = current_upload_keys
                     st.toast(f"🎉 Successfully loaded {len(all_candidates)} candidates!", icon="✅")
-                    # Clear previous ranked data to force refresh
                     st.session_state.pop("ranked_data", None)
         else:
             if "uploaded_candidates" in st.session_state:
@@ -527,15 +582,7 @@ def main():
     # ── Ranking output ────────────────────────────────────────────────────────
     if rank_clicked or st.session_state.get("ranked_data"):
         if rank_clicked:
-            try:
-                try:
-                    jd_raw = json.loads(jd_input)
-                except json.JSONDecodeError:
-                    jd_raw = {"description": jd_input}
-            except Exception as e:
-                st.error(f"❌ Invalid JD: {e}")
-                return
-
+            jd_raw = st.session_state["active_jd"]
             with st.spinner("🧠 Running AI ranking pipeline..."):
                 if "uploaded_candidates" in st.session_state:
                     cands_json = json.dumps(st.session_state["uploaded_candidates"])

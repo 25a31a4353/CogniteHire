@@ -264,3 +264,124 @@ if __name__ == "__main__":
     result = parse_jd(sample_dict)
     print("✅ Parsed JD:")
     print(json.dumps(result, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# JD Refinement (Chatspace)
+# ---------------------------------------------------------------------------
+
+def refine_jd_locally(current_jd: dict, prompt: str) -> dict:
+    """Refine job description locally using simple regex / keyword rules."""
+    import re
+    updated = dict(current_jd)
+    prompt_lower = prompt.lower().strip()
+
+    # 1. Experience matching e.g. "5 years experience", "3+ years"
+    exp_match = re.search(r'(\d+)\s*(?:\+|-)?\s*years?', prompt_lower)
+    if exp_match:
+        updated["min_experience_years"] = int(exp_match.group(1))
+
+    # 2. Check for explicit "add X" or "require X"
+    add_match = re.search(r'(?:add|require|include|need)\s+([a-zA-Z0-9#\+\.\s]+)', prompt_lower)
+    remove_match = re.search(r'(?:remove|delete|exclude|no)\s+([a-zA-Z0-9#\+\.\s]+)', prompt_lower)
+
+    # Search for any known skills in the prompt text
+    mentioned_skills = []
+    for skill in KNOWN_SKILLS:
+        pattern = r'\b' + re.escape(skill) + r'\b'
+        if re.search(pattern, prompt, re.IGNORECASE):
+            mentioned_skills.append(skill)
+
+    if add_match:
+        added_raw = add_match.group(1).strip()
+        skills_to_add = [s.strip() for s in re.split(r'\b(?:and|or|&)\b|[,;|]', added_raw) if s.strip()]
+        for skill_to_add in skills_to_add:
+            matches = [s for s in KNOWN_SKILLS if s.lower() == skill_to_add.lower()]
+            added_skill = matches[0] if matches else skill_to_add.title()
+            if added_skill not in updated["required_skills"]:
+                updated["required_skills"].append(added_skill)
+    elif remove_match:
+        removed_raw = remove_match.group(1).strip()
+        skills_to_remove = [s.strip().lower() for s in re.split(r'\b(?:and|or|&)\b|[,;|]', removed_raw) if s.strip()]
+        updated["required_skills"] = [s for s in updated["required_skills"] if s.lower() not in skills_to_remove]
+        updated["preferred_skills"] = [s for s in updated["preferred_skills"] if s.lower() not in skills_to_remove]
+    else:
+        # If the user just typed some skills like "python, sql, aws", add them!
+        if mentioned_skills:
+            for ms in mentioned_skills:
+                if ms not in updated["required_skills"]:
+                    updated["required_skills"].append(ms)
+        
+        # Try to infer job title
+        for role_kw in ["developer", "engineer", "analyst", "manager", "designer", "consultant", "scientist", "fresher", "intern"]:
+            if role_kw in prompt_lower:
+                title_clean = re.sub(
+                    r'^(?:looking\s+for\s+(?:a\s+)?|need\s+(?:a\s+)?|hire\s+(?:a\s+)?|want\s+(?:a\s+)?|search\s+for\s+(?:a\s+)?|find\s+(?:a\s+)?|hiring\s+(?:a\s+)?|we\s+are\s+hiring\s+(?:a\s+)?|i\s+want\s+to\s+hire\s+(?:a\s+)?)',
+                    '',
+                    prompt,
+                    flags=re.IGNORECASE
+                ).strip()
+                
+                # Title case other words but keep specific acronyms capitalized
+                words = title_clean.split()
+                title_words = []
+                for w in words:
+                    w_lower = w.lower()
+                    if w_lower in ["mlops", "ml", "ai"]:
+                        title_words.append("MLOps" if w_lower == "mlops" else w.upper())
+                    else:
+                        title_words.append(w.capitalize())
+                updated["title"] = " ".join(title_words)
+                break
+
+    return updated
+
+
+def refine_jd_with_gemini(current_jd: dict, prompt: str, api_key: str) -> dict:
+    """Use Gemini API to refine the job description based on user prompt."""
+    import re
+    import json
+    import google.generativeai as genai
+    genai.configure(api_key=api_key)
+
+    system_instructions = """You are an AI assistant helping a recruiter build and refine a structured Job Description (JD).
+Update the current Job Description JSON based on the user's request. Keep the other fields intact or refine them logically to fit.
+For required_skills, list technical skills that are essential.
+Return ONLY valid JSON matching this schema:
+{
+  "title": "Job Title",
+  "company": "Company Name",
+  "required_skills": ["Skill1", "Skill2"],
+  "preferred_skills": ["Skill3", "Skill4"],
+  "min_experience_years": 3,
+  "education": "Degree requirements",
+  "domain": "Technology / Business / etc.",
+  "role_level": "junior / mid / senior",
+  "description": "Short description of the role"
+}"""
+
+    prompt_text = f"""Current Job Description:
+{json.dumps(current_jd, indent=2)}
+
+User request/input:
+"{prompt}"
+
+Updated JSON:"""
+
+    model = genai.GenerativeModel("gemini-1.5-flash")
+    response = model.generate_content(
+        prompt_text,
+        generation_config=genai.types.GenerationConfig(
+            temperature=0.2,
+            max_output_tokens=512,
+        ),
+    )
+    res_text = response.text
+
+    # Extract JSON block
+    match = re.search(r'\{.*\}', res_text, re.DOTALL)
+    if match:
+        return json.loads(match.group())
+    else:
+        return json.loads(res_text)
+
